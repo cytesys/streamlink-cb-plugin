@@ -6,68 +6,15 @@ $metadata author
 """
 
 import re
-import requests
 
-from io import BytesIO
-from time import monotonic
-from datetime import timedelta
 from string import ascii_letters, digits
 from random import choices as random_choices
-from requests.adapters import BaseAdapter
-from curl_cffi import requests as curl_requests
+from curl_adapter import CurlCffiAdapter
 
 from streamlink.exceptions import PluginError
 from streamlink.plugin import Plugin, pluginmatcher
 from streamlink.plugin.api import validate
 from streamlink.stream.hls import HLSStream
-
-class CBAdapter(BaseAdapter):
-    def __init__(self):
-        super().__init__()
-        self._curl = curl_requests.Session(impersonate="chrome")
-
-    def send(
-        self,
-        request,
-        stream=False,
-        timeout=None,
-        verify=True,
-        cert=None,
-        proxies=None,
-    ):
-        start = monotonic()
-        try:
-            curl_response = self._curl.request(
-                method=request.method,
-                url=request.url,
-                headers=dict(request.headers),
-                data=request.body,
-                timeout=timeout,
-                verify=verify,
-                cert=cert,
-                proxies=proxies,
-                allow_redirects=False,
-            )
-        except Exception as exc:
-            raise requests.exceptions.ConnectionError(exc, request=request) from exc
-
-        response = requests.Response()
-        response.status_code = curl_response.status_code
-        response.headers = requests.structures.CaseInsensitiveDict(
-            curl_response.headers
-        )
-        response._content = curl_response.content
-        response._content_consumed = not stream
-        response.url = curl_response.url
-        response.request = request
-        response.reason = getattr(curl_response, "reason", None)
-        response.encoding = requests.utils.get_encoding_from_headers(response.headers)
-        response.elapsed = timedelta(seconds=monotonic() - start)
-        response.raw = BytesIO(curl_response.content)
-        return response
-
-    def close(self):
-        pass
 
 @pluginmatcher(re.compile(r"https?://(\w+\.)?chaturbate\.com/(?P<username>\w+)"))
 class Chaturbate(Plugin):
@@ -76,27 +23,20 @@ class Chaturbate(Plugin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        if not isinstance(self.session.http.get_adapter("https://"), CBAdapter):
-            self.session.http.mount("https://", CBAdapter())
+        self.session.http.mount("https://", CurlCffiAdapter())
 
-        if self._get_cookie("csrftoken") in (None, ""):
-            self.session.http.cookies.set(
-                "csrftoken",
-                "".join(random_choices(ascii_letters + digits, k=32,)),
-                domain="chaturbate.com",
-            )
+        self._csrftoken = "".join(random_choices(ascii_letters + digits, k=32,))
+        self.session.http.cookies.set(
+            "csrftoken",
+            self._csrftoken,
+            domain="chaturbate.com",
+        )
 
-        if self._get_cookie("agreeterms") in (None, ""):
-            self.session.http.cookies.set("agreeterms", "1", domain="chaturbate.com")
-
-    def _get_cookie(self, name: str) -> str | None:
-        return self.session.http.cookies.get(name, domain="chaturbate.com")
-
-    def _get_csrf_token(self) -> str:
-        token = self._get_cookie("csrftoken")
-        if token is None:
-            raise PluginError("Could not get the CSRF token")
-        return token
+        self.session.http.cookies.set(
+            "agreeterms",
+            "1",
+            domain="chaturbate.com"
+        )
 
     def _get_streams(self):
         username = self.match.group("username").lower()
@@ -118,7 +58,7 @@ class Chaturbate(Plugin):
                 "bandwidth": (None, "high"),
                 "exclude_edge": (None, ""),
                 "current_edge": (None, ""),
-                "csrfmiddlewaretoken": (None, self._get_csrf_token()),
+                "csrfmiddlewaretoken": (None, self._csrftoken),
             },
             schema=validate.Schema(
                 validate.parse_json(),
@@ -126,7 +66,6 @@ class Chaturbate(Plugin):
                     "success": bool,
                     "url": str,
                     "room_status": str,
-                    "hidden_message": str,
                 }
             )
         )
@@ -135,9 +74,6 @@ class Chaturbate(Plugin):
             raise PluginError("This room does not exist")
 
         self.logger.info("Stream status: %s", data['room_status'])
-
-        if data['hidden_message']:
-            self.logger.info("Hidden message: %s", data['hidden_message'])
 
         if not data['url']:
             return None
