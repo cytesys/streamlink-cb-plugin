@@ -6,16 +6,78 @@ $metadata author
 """
 
 import re
+import requests
 
+from time import monotonic
+from datetime import timedelta
 from string import ascii_letters, digits
 from random import choices as random_choices
-from curl_adapter import CurlCffiAdapter
+from requests.adapters import BaseAdapter
 
 from streamlink.exceptions import PluginError
-from streamlink.plugin import Plugin, pluginmatcher
+from streamlink.plugin import Plugin, pluginmatcher, pluginargument
 from streamlink.plugin.api import validate
 from streamlink.stream.hls import HLSStream
 
+class CBAdapter(BaseAdapter):
+    def __init__(self):
+        super().__init__()
+        from curl_cffi import requests as curl_requests
+        self._curl = curl_requests.Session(impersonate="chrome")
+
+    def send(
+        self,
+        request,
+        stream=False,
+        timeout=None,
+        verify=True,
+        cert=None,
+        proxies=None,
+    ):
+        if stream:
+            raise NotImplementedError("Stream functionality is not implemented")
+
+        start = monotonic()
+        try:
+            curl_response = self._curl.request(
+                method=request.method,
+                url=request.url,
+                headers=dict(request.headers),
+                data=request.body,
+                timeout=timeout,
+                verify=verify,
+                cert=cert,
+                proxies=proxies,
+                allow_redirects=False,
+            )
+        except Exception as exc:
+            raise requests.exceptions.ConnectionError(exc, request=request) from exc
+
+        response = requests.Response()
+        response.status_code = curl_response.status_code
+        response.headers = requests.structures.CaseInsensitiveDict(curl_response.headers)
+        response._content = curl_response.content
+        response._content_consumed = True
+        response.url = curl_response.url
+        response.request = request
+        response.reason = curl_response.reason
+        response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+        response.elapsed = timedelta(seconds=monotonic() - start)
+        return response
+
+    def close(self):
+        self._curl.close()
+
+@pluginargument(
+    "minimal-adapter",
+    action="store_true",
+    help="Use the custom minimal adapter",
+)
+@pluginargument(
+    "no-adapter",
+    action="store_true",
+    help="Don't use any adapters",
+)
 @pluginmatcher(re.compile(r"https?://(\w+\.)?chaturbate\.com/(?P<username>\w+)"))
 class Chaturbate(Plugin):
     _API_HLS_URL = "https://chaturbate.com/get_edge_hls_url_ajax/"
@@ -23,7 +85,24 @@ class Chaturbate(Plugin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        self.session.http.mount("https://", CurlCffiAdapter())
+        if self.get_option('no-adapter'):
+            self.logger.info("Not using any adapters")
+        else:
+            if self.get_option('minimal-adapter'):
+                self.logger.info("Using the minimal adapter")
+                try:
+                    self.session.http.mount("https://", CBAdapter())
+                except ModuleNotFoundError:
+                    self.logger.critical("You must install curl-cffi for this to work")
+                    raise PluginError("curl-cffi is not installed")
+            else:
+                self.logger.info("Using the default adapter")
+                try:
+                    from curl_adapter import CurlCffiAdapter
+                except ModuleNotFoundError:
+                    self.logger.critical("You must install curl-adapter for this to work")
+                    raise PluginError("curl-adapter is not installed")
+                self.session.http.mount("https://", CurlCffiAdapter())
 
         self._csrftoken = "".join(random_choices(ascii_letters + digits, k=32,))
         self.session.http.cookies.set(
